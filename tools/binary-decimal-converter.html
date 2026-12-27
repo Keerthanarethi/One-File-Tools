@@ -136,8 +136,8 @@
         border-color: var(--accent);
       }
       .bits {
-        display: grid;
-        grid-template-columns: repeat(8, 1fr);
+        display: flex;
+        flex-wrap: nowrap;
         gap: 4px;
         margin-top: 1rem;
       }
@@ -146,6 +146,8 @@
         display: flex;
         align-items: center;
         justify-content: center;
+        flex: 1;
+        min-width: 0;
         border-radius: 4px;
         font-weight: 600;
         cursor: pointer;
@@ -233,6 +235,31 @@
 
       function convert() {
         var val = input.value.trim();
+        if (val === "") {
+          document.getElementById("bin").textContent = "-";
+          document.getElementById("dec").textContent = "-";
+          document.getElementById("hex").textContent = "-";
+          document.getElementById("oct").textContent = "-";
+          bits.innerHTML = "";
+          return;
+        }
+
+        var patterns = {
+          2: /^[01]+$/,
+          10: /^[0-9]+$/,
+          16: /^[0-9A-Fa-f]+$/,
+          8: /^[0-7]+$/
+        };
+
+        if (!patterns[currentBase].test(val)) {
+          document.getElementById("bin").textContent = "-";
+          document.getElementById("dec").textContent = "-";
+          document.getElementById("hex").textContent = "-";
+          document.getElementById("oct").textContent = "-";
+          bits.innerHTML = "";
+          alert("Invalid number for selected base");
+          return;
+        }
         var dec;
         try {
           if (currentBase === 2) dec = parseInt(val, 2);
@@ -264,10 +291,12 @@
       function renderBits(binary) {
         var padded = binary.padStart(8, "0");
         var html = "";
-        for (var i = 0; i < 8; i++) {
+
+        for (var i = 0; i < padded.length; i++) {
           var bit = padded[i];
           html += '<div class="bit bit-' + bit + '">' + bit + "</div>";
         }
+
         bits.innerHTML = html;
       }
 
