@@ -207,6 +207,24 @@
         <div class="card-header">Binary Bit Display</div>
         <div class="bits" id="bits"></div>
       </div>
+      <div class="card">
+        <div class="card-header">Complements</div>
+        <p style="color: var(--muted); font-size: 0.875rem">Signed binary uses 8-bit two's-complement representation (-128 to 127). Complements are calculated from the binary magnitude.</p>
+        <div class="results">
+          <div class="result-row">
+            <span class="result-label">1's Complement</span>
+            <span class="result-value" id="ones-complement">-</span>
+          </div>
+          <div class="result-row">
+            <span class="result-label">2's Complement</span>
+            <span class="result-value" id="twos-complement">-</span>
+          </div>
+          <div class="result-row">
+            <span class="result-label">Signed Binary (8-bit)</span>
+            <span class="result-value" id="signed-binary">-</span>
+          </div>
+        </div>
+      </div>
     </div>
 
     <footer>
@@ -240,22 +258,40 @@
           document.getElementById("dec").textContent = "-";
           document.getElementById("hex").textContent = "-";
           document.getElementById("oct").textContent = "-";
+          document.getElementById("ones-complement").textContent = "-";
+          document.getElementById("twos-complement").textContent = "-";
+          document.getElementById("signed-binary").textContent = "-";
           bits.innerHTML = "";
           return;
         }
 
         var patterns = {
-          2: /^[01]+$/,
-          10: /^[0-9]+$/,
-          16: /^[0-9A-Fa-f]+$/,
-          8: /^[0-7]+$/
+          2: /^-?[01]+$/,
+          10: /^-?[0-9]+$/,
+          16: /^-?[0-9A-Fa-f]+$/,
+          8: /^-?[0-7]+$/
         };
+
+        if (val === "-") {
+          document.getElementById("bin").textContent = "-";
+          document.getElementById("dec").textContent = "-";
+          document.getElementById("hex").textContent = "-";
+          document.getElementById("oct").textContent = "-";
+          document.getElementById("ones-complement").textContent = "-";
+          document.getElementById("twos-complement").textContent = "-";
+          document.getElementById("signed-binary").textContent = "-";
+          bits.innerHTML = "";
+          return;
+        }
 
         if (!patterns[currentBase].test(val)) {
           document.getElementById("bin").textContent = "-";
           document.getElementById("dec").textContent = "-";
           document.getElementById("hex").textContent = "-";
           document.getElementById("oct").textContent = "-";
+          document.getElementById("ones-complement").textContent = "-";
+          document.getElementById("twos-complement").textContent = "-";
+          document.getElementById("signed-binary").textContent = "-";
           bits.innerHTML = "";
           alert("Invalid number for selected base");
           return;
@@ -271,6 +307,14 @@
         }
 
         if (isNaN(dec)) dec = 0;
+        if (dec < -128 || dec > 127) {
+          document.getElementById("signed-binary").textContent = "Out of range";
+          document.getElementById("signed-binary").dataset.val = "";
+        } else {
+          var signedBinary = (dec & 255).toString(2).padStart(8, "0");
+          document.getElementById("signed-binary").textContent = signedBinary;
+          document.getElementById("signed-binary").dataset.val = signedBinary;
+        }
 
         var bin = dec.toString(2);
         var hex = dec.toString(16).toUpperCase();
@@ -285,7 +329,22 @@
         document.getElementById("oct").textContent = oct;
         document.getElementById("oct").dataset.val = oct;
 
-        renderBits(bin);
+        renderBits(bin.replace("-", ""));
+
+        var binary = Math.abs(dec).toString(2);
+        var padded = binary.padStart(8, "0");
+
+        var ones = "";
+        for (var i = 0; i < padded.length; i++) {
+          ones += padded[i] === "0" ? "1" : "0";
+        }
+
+        var twos = (parseInt(ones, 2) + 1).toString(2).padStart(padded.length, "0").slice(-padded.length);
+
+        document.getElementById("ones-complement").textContent = ones;
+        document.getElementById("twos-complement").textContent = twos;
+        document.getElementById("ones-complement").dataset.val = ones;
+        document.getElementById("twos-complement").dataset.val = twos;
       }
 
       function renderBits(binary) {
