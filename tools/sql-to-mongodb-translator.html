@@ -290,16 +290,76 @@
             const whereRegex = /WHERE\s+(.+?)(?=\s+GROUP BY|\s+ORDER BY|\s+LIMIT|$)/i;
             const groupByRegex = /GROUP BY\s+(.+?)(?=\s+ORDER BY|\s+LIMIT|$)/i;
             const orderByRegex = /ORDER BY\s+(.+?)(?=\s+LIMIT|$)/i;
-            const limitRegex = /LIMIT\s+(\d+)/i;
+            const limitRegex = /LIMIT\s+(-?\d+(?:\.\d+)?)(?=\s|;|$)/i;
 
             const selectMatch = this.query.match(selectRegex);
             const fromMatch = this.query.match(fromRegex);
             const whereMatch = this.query.match(whereRegex);
             const groupByMatch = this.query.match(groupByRegex);
             const orderByMatch = this.query.match(orderByRegex);
+            if (/\bORDER\s+BY\s*$/i.test(this.query)) {
+              throw new Error("Missing column name after ORDER BY.");
+            }
             const limitMatch = this.query.match(limitRegex);
+            if (/\bLIMIT\s*$/i.test(this.query)) {
+              throw new Error("Missing value after LIMIT.");
+            }
+            const queryWithoutStrings = this.query.replace(/'(?:''|[^'])*'|"(?:\\.|[^"\\])*"/g, "");
 
-            if (!fromMatch) throw new Error("Missing FROM clause.");
+            const offsetMatches = [...queryWithoutStrings.matchAll(/\bOFFSET\b/gi)];
+
+            const offsetMatch = offsetMatches.find((match) => {
+              return /\b(?:LIMIT|ORDER\s+BY)\b/i.test(queryWithoutStrings.slice(0, match.index));
+            });
+
+            if (offsetMatch) {
+              const offsetValue = queryWithoutStrings
+                .slice(offsetMatch.index + offsetMatch[0].length)
+                .trim()
+                .split(/\s+LIMIT\b/i)[0]
+                .trim();
+
+              if (offsetValue === "") {
+                throw new Error("Invalid or incomplete OFFSET clause.");
+              }
+
+              if (/^\d+(?:\.\d+)?$/.test(offsetValue)) {
+                throw new Error("OFFSET is not supported.");
+              }
+
+              throw new Error("Invalid or incomplete OFFSET clause.");
+            }
+            if (/\bLIMIT\s+/i.test(this.query) && !limitMatch) {
+              throw new Error("Invalid LIMIT value.");
+            }
+            if (limitMatch) {
+              const remainingAfterLimit = this.query
+                .slice(limitMatch.index + limitMatch[0].length)
+                .trim()
+                .replace(/;$/, "")
+                .trim();
+
+              if (remainingAfterLimit !== "") {
+                throw new Error("Invalid LIMIT value.");
+              }
+            }
+            if (limitMatch && limitMatch[1].includes(".")) {
+              throw new Error("LIMIT must be an integer.");
+            }
+            if (!/^\s*SELECT\b/i.test(this.query)) {
+              throw new Error("Missing SELECT clause.");
+            }
+
+            if (!selectMatch) {
+              throw new Error("Missing FROM clause or invalid SELECT clause.");
+            }
+            if (!fromMatch) {
+              if (/\bFROM\s*$/i.test(this.query)) {
+                throw new Error("Missing table name after FROM.");
+              }
+
+              throw new Error("Missing FROM clause.");
+            }
 
             // 1. $match (WHERE)
             if (whereMatch) {
@@ -344,10 +404,54 @@
                 });
               }
               this.pipeline.push({ $group: groupStage });
+              // Project grouped fields and aggregate results
+              const projectStage = {
+                _id: 0
+              };
+
+              groupFields.forEach((field) => {
+                projectStage[field] = `$_id.${field}`;
+              });
+
+              Object.keys(groupStage).forEach((key) => {
+                if (key !== "_id") {
+                  projectStage[key] = 1;
+                }
+              });
+
+              this.pipeline.push({ $project: projectStage });
+              // Handle aggregate functions without GROUP BY
+            } else if (selectMatch && /(?:COUNT|SUM|AVG)\s*\(/i.test(selectMatch[1])) {
+              const groupStage = { _id: null };
+
+              const selectParts = selectMatch[1].split(",").map((s) => s.trim());
+
+              selectParts.forEach((part) => {
+                const aliasMatch = part.match(/AS\s+([^\s]+)/i);
+                const alias = aliasMatch ? aliasMatch[1] : null;
+
+                if (/COUNT\s*\(\s*\*\s*\)/i.test(part)) {
+                  groupStage[alias || "count"] = { $sum: 1 };
+                } else if (/SUM\s*\((.*?)\)/i.test(part)) {
+                  const fieldMatch = part.match(/SUM\s*\((.*?)\)/i);
+                  if (fieldMatch) {
+                    const field = fieldMatch[1].trim();
+                    groupStage[alias || `total_${field}`] = { $sum: `$${field}` };
+                  }
+                } else if (/AVG\s*\((.*?)\)/i.test(part)) {
+                  const fieldMatch = part.match(/AVG\s*\((.*?)\)/i);
+                  if (fieldMatch) {
+                    const field = fieldMatch[1].trim();
+                    groupStage[alias || `avg_${field}`] = { $avg: `$${field}` };
+                  }
+                }
+              });
+
+              this.pipeline.push({ $group: groupStage });
             }
 
             // 3. $project (SELECT - if not grouped)
-            if (selectMatch && !groupByMatch) {
+            if (selectMatch && !groupByMatch && !/(?:COUNT|SUM|AVG)\s*\(/i.test(selectMatch[1])) {
               if (selectMatch[1].trim() !== "*") {
                 const projectStage = {};
                 const fields = selectMatch[1].split(",").map((f) => f.trim());
@@ -359,7 +463,9 @@
                     projectStage[f] = 1;
                   }
                 });
-                projectStage._id = 0; // default exclude _id unless specified
+                if (!fields.includes("_id")) {
+                  projectStage._id = 0;
+                }
                 this.pipeline.push({ $project: projectStage });
               }
             }
@@ -368,20 +474,46 @@
             if (orderByMatch) {
               const sortStage = {};
               const sorts = orderByMatch[1].split(",").map((s) => s.trim());
+              if (sorts.some((s) => s === "")) {
+                throw new Error("Invalid ORDER BY column.");
+              }
+
               sorts.forEach((s) => {
                 const parts = s.split(/\s+/);
                 const field = parts[0];
-                const order = parts[1] && parts[1].toUpperCase() === "DESC" ? -1 : 1;
+                const direction = parts[1]?.toUpperCase();
+                if (!/^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$/.test(field)) {
+                  throw new Error("Invalid ORDER BY column.");
+                }
+
+                if (direction && direction !== "ASC" && direction !== "DESC") {
+                  throw new Error("Invalid ORDER BY direction.");
+                }
+
+                const order = direction === "DESC" ? -1 : 1;
                 sortStage[field] = order;
               });
+
               this.pipeline.push({ $sort: sortStage });
             }
 
             // 5. $limit (LIMIT)
             if (limitMatch) {
-              this.pipeline.push({ $limit: parseInt(limitMatch[1], 10) });
-            }
+              const limit = Number(limitMatch[1]);
 
+              if (!Number.isInteger(limit)) {
+                throw new Error("LIMIT must be an integer.");
+              }
+              if (!Number.isSafeInteger(limit)) {
+                throw new Error("LIMIT value is too large.");
+              }
+
+              if (limit < 0) {
+                throw new Error("LIMIT cannot be negative.");
+              }
+
+              this.pipeline.push({ $limit: limit });
+            }
             return this.pipeline;
           } catch (error) {
             throw new Error(`Parse Error: ${error.message}`);
@@ -391,49 +523,106 @@
         parseWhereCondition(whereStr) {
           const condition = {};
 
-          // Very basic AND splitting (nested/OR conditions require full AST)
+          // Handle OR conditions
+          const orParts = whereStr.split(/\s+OR\s+/i);
+
+          if (orParts.length > 1) {
+            condition.$or = orParts.map((orPart) => {
+              const andParts = orPart.split(/\s+AND\s+/i);
+
+              if (andParts.length > 1) {
+                return {
+                  $and: andParts.map((part) => this.parseWhereCondition(part.trim()))
+                };
+              }
+
+              return this.parseWhereCondition(orPart.trim());
+            });
+
+            return condition;
+          }
+
+          // Handle AND conditions
           const andParts = whereStr.split(/\s+AND\s+/i);
 
-          andParts.forEach((part) => {
-            part = part.trim();
-            // operators: =, !=, <>, >, <, >=, <=
-            let match;
+          if (andParts.length > 1) {
+            condition.$and = andParts.map((part) => this.parseWhereCondition(part.trim()));
 
-            if ((match = part.match(/(.+?)\s*(>=|<=|!=|<>|>|<|=)\s*(.+)/))) {
-              const field = match[1].trim();
-              const op = match[2].trim();
-              let val = match[3].trim();
+            return condition;
+          }
+          // Handle IS NULL
+          const nullMatch = whereStr.match(/^(.+?)\s+IS\s+NULL$/i);
 
-              // Remove quotes from strings
-              if ((val.startsWith("'") && val.endsWith("'")) || (val.startsWith('"') && val.endsWith('"'))) {
-                val = val.substring(1, val.length - 1);
-              } else if (!isNaN(val)) {
-                val = Number(val); // parse numbers
-              }
+          if (nullMatch) {
+            const field = nullMatch[1].trim();
 
-              switch (op) {
-                case "=":
-                  condition[field] = val;
-                  break;
-                case "!=":
-                case "<>":
-                  condition[field] = { $ne: val };
-                  break;
-                case ">":
-                  condition[field] = { $gt: val };
-                  break;
-                case ">=":
-                  condition[field] = { $gte: val };
-                  break;
-                case "<":
-                  condition[field] = { $lt: val };
-                  break;
-                case "<=":
-                  condition[field] = { $lte: val };
-                  break;
-              }
-            }
-          });
+            return {
+              [field]: null
+            };
+          }
+
+          // Handle IS NOT NULL
+          const notNullMatch = whereStr.match(/^(.+?)\s+IS\s+NOT\s+NULL$/i);
+
+          if (notNullMatch) {
+            const field = notNullMatch[1].trim();
+
+            return {
+              [field]: { $ne: null }
+            };
+          }
+
+          // Handle comparison operators
+          const match = whereStr.match(/^(.+?)\s*(>=|<=|!=|<>|>|<|=)\s*(.+)$/);
+
+          if (!match) {
+            throw new Error("Unsupported WHERE condition.");
+          }
+
+          const field = match[1].trim();
+          const op = match[2].trim();
+          let val = match[3].trim();
+
+          // Convert values
+          if (val.startsWith("'") && val.endsWith("'")) {
+            val = val.substring(1, val.length - 1);
+            val = val.replace(/''/g, "'");
+          } else if (val.startsWith('"') && val.endsWith('"')) {
+            val = val.substring(1, val.length - 1);
+          } else if (val.toLowerCase() === "true") {
+            val = true;
+          } else if (val.toLowerCase() === "false") {
+            val = false;
+          } else if (!isNaN(val) && val !== "") {
+            val = Number(val);
+          }
+
+          switch (op) {
+            case "=":
+              condition[field] = val;
+              break;
+
+            case "!=":
+            case "<>":
+              condition[field] = { $ne: val };
+              break;
+
+            case ">":
+              condition[field] = { $gt: val };
+              break;
+
+            case ">=":
+              condition[field] = { $gte: val };
+              break;
+
+            case "<":
+              condition[field] = { $lt: val };
+              break;
+
+            case "<=":
+              condition[field] = { $lte: val };
+              break;
+          }
 
           return condition;
         }
